@@ -177,6 +177,8 @@ async function cautaCsm(numarDosar, numeParte, codInstitutie) {
   for (const g of potrivite) {
     const det = await csmPost('/Dosar', { dosarId: String(g.dosarId), utilizatorId: null });
     rezultate.push({
+      dosarId: String(g.dosarId),
+      linkCsm: 'https://portal.csm1909.ro/dosar/' + String(g.dosarId),
       numar: String(g.numarDosar || '').trim(),
       institutie: g.denumireInstitutie || '',
       stadiuProcesual: (det && det.denumireStadiuProcesual) || g.stadiuProcesual || '',
