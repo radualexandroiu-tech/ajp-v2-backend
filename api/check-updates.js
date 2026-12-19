@@ -226,7 +226,7 @@ async function cautaCsm(dosar) {
   const rezultate = [];
   for (const g of potrivite) {
     const det = await csmPost('/Dosar', { dosarId: String(g.dosarId), utilizatorId: null });
-    rezultate.push({ institutie: g.denumireInstitutie, sedinte: sedinteCsm(det || {}) });
+    rezultate.push({ institutie: g.denumireInstitutie, numar: String(g.numarDosar || '').trim(), linkCsm: 'https://portal.csm1909.ro/dosar/' + String(g.dosarId), sedinte: sedinteCsm(det || {}) });
   }
   return rezultate;
 }
@@ -414,6 +414,9 @@ module.exports = async function handler(req, res) {
       try {
         const rezultate = await cautaDosarUnificat(dosar);
         if (!rezultate || !rezultate.length) return;
+        // retinem linkul direct catre dosar pe portalul nou (daca dosarul a fost gasit acolo)
+        const rLink = rezultate.find(x => x.linkCsm && String(x.numar || '').trim().toLowerCase() === String(dosar.numar || '').trim().toLowerCase());
+        if (rLink && dosar.linkCsm !== rLink.linkCsm) { dosar.linkCsm = rLink.linkCsm; schimbat = true; }
         for (const r of rezultate) {
           const sedinte = r.sedinte || [];
           for (const s of sedinte) {
