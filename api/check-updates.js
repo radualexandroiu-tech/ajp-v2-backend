@@ -156,6 +156,122 @@ async function apeleazaPortal(body) {
   return j.result;
 }
 
+// ================================================================
+// Portalul nou al instantelor (ECRIS V): portal.csm1909.ro
+// Se interogheaza INTAI portalul nou; daca dosarul nu e gasit acolo (instanta
+// nemigrata) sau portalul nu raspunde, se foloseste portal.just.ro ca pana acum.
+// Portalul nou accepta conexiuni doar din Europa, de aceea functia ruleaza in
+// regiunea Frankfurt (vezi vercel.json).
+// ================================================================
+const CSM_BASE = 'https://portal-be.csm1909.ro/api';
+let csmIndisponibil = false; // se reseteaza la fiecare rulare; daca portalul nou nu raspunde, nu mai insistam
+
+async function csmPost(cale, body) {
+  const r = await fetch(CSM_BASE + cale, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!r.ok) throw new Error('CSM HTTP ' + r.status);
+  return r.json();
+}
+
+// Cauta termenul urmator scris in textul solutiei: "T: 17.12.2026, ora 12:10 - ..."
+function termenDinSolutie(txt) {
+  const m = /T:\s*(\d{2})\.(\d{2})\.(\d{4})(?:\s*,?\s*ora\s*(\d{1,2}):(\d{2}))?/i.exec(txt || '');
+  if (!m) return null;
+  return { data: m[3] + '-' + m[2] + '-' + m[1], ora: m[4] ? String(m[4]).padStart(2,'0') + ':' + m[5] : null };
+}
+
+// Transforma raspunsul portalului nou in aceeasi forma ca la portal.just.ro
+function sedinteCsm(dosarCsm) {
+  const sedinte = (dosarCsm.sedinte || []).map(s => ({
+    data: s.dataSedinta,
+    ora: s.oraEstimata ? String(s.oraEstimata).slice(0,5) : null,
+    complet: s.complet || '',
+    solutieSumar: s.solutiePeScurt || ''
+  })).filter(s => s.data);
+  // Termenul urmator apare doar in textul solutiei ultimei sedinte
+  for (const s of sedinte.slice()) {
+    const t = termenDinSolutie(s.solutieSumar);
+    if (!t) continue;
+    const exista = sedinte.find(x => String(x.data).slice(0,10) === t.data);
+    if (exista) {
+      // sedinta cu aceeasi data exista deja (cu ora estimata): o corectam doar daca inca nu are solutie
+      if (!exista.solutieSumar && t.ora) exista.ora = t.ora;
+    } else {
+      sedinte.push({ data: t.data + 'T00:00:00', ora: t.ora, complet: s.complet, solutieSumar: '' });
+    }
+  }
+  return sedinte;
+}
+
+async function cautaCsm(dosar) {
+  if (csmIndisponibil) return null;
+  const cod = detInst(dosar.instanta);
+  const numar = String(dosar.numar || '').trim().toLowerCase();
+  let lista;
+  try {
+    lista = await csmPost('/Cautare/CautaDosare', { institutie_id: null, numarDosar: String(dosar.numar || '').trim(), numeParte: '', dataStartDosar: null, dataStopDosar: null });
+  } catch (e) {
+    // eroare de retea / portal indisponibil: nu mai incercam la ceilalti in aceasta rulare
+    csmIndisponibil = true;
+    console.error('Portal nou (CSM) indisponibil:', e.message);
+    return null;
+  }
+  if (!Array.isArray(lista)) return null;
+  const potrivite = lista.filter(x => String(x.numarDosar || '').trim().toLowerCase() === numar && detInst(x.denumireInstitutie) === cod);
+  if (!potrivite.length) return null;
+  const rezultate = [];
+  for (const g of potrivite) {
+    const det = await csmPost('/Dosar', { dosarId: String(g.dosarId), utilizatorId: null });
+    rezultate.push({ institutie: g.denumireInstitutie, sedinte: sedinteCsm(det || {}) });
+  }
+  return rezultate;
+}
+
+// Portalul nou intai, apoi cel vechi. Raspuns gol = se pastreaza ce exista deja.
+async function cautaDosarUnificat(dosar) {
+  try {
+    const nou = await cautaCsm(dosar);
+    if (nou && nou.some(r => r.sedinte.length)) return nou;
+  } catch (e) {
+    console.error('Eroare portal nou pentru ' + dosar.numar + ':', e.message);
+  }
+  return apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dosar.numar, institutie: detInst(dosar.instanta) });
+}
+
+// Dosar terminat cu cale de atac: cauta pe portalul nou aceeasi cauza la o ALTA instanta
+// (numarul ramane acelasi; la instanta superioara poate apare cu sufix, ex. /a1).
+async function cautaApelCsm(dos) {
+  if (csmIndisponibil) return [];
+  const numar = String(dos.numar || '').trim().toLowerCase();
+  if (!numar) return [];
+  let lista;
+  try {
+    lista = await csmPost('/Cautare/CautaDosare', { institutie_id: null, numarDosar: String(dos.numar).trim(), numeParte: '', dataStartDosar: null, dataStopDosar: null });
+  } catch (e) {
+    csmIndisponibil = true;
+    console.error('Portal nou (CSM) indisponibil la verificarea apelului:', e.message);
+    return [];
+  }
+  if (!Array.isArray(lista)) return [];
+  const codInitial = detInst(dos.instanta);
+  return lista
+    .filter(x => {
+      const n = String(x.numarDosar || '').trim().toLowerCase();
+      return n === numar || n.indexOf(numar + '/') === 0;
+    })
+    .map(x => x.denumireInstitutie || '')
+    .filter(nume => {
+      if (!nume) return false;
+      const cod = detInst(nume);
+      if (cod && codInitial) return cod !== codInitial;
+      return normTxt(nume).indexOf(normTxt(dos.instanta || '').slice(0,10)) === -1;
+    });
+}
+
 function textCaleAtac(cale) {
   const m = { 'Apel': 'Apel declarat', 'Recurs': 'Recurs declarat', 'Contestatie': 'Contestatie declarata' };
   return m[cale] || (cale + ' declarat(a)');
@@ -253,9 +369,8 @@ async function ruleazaInLoturi(items, marimeLot, fn) {
   }
 }
 
-module.exports.config = { maxDuration: 60 };
-
 module.exports = async function handler(req, res) {
+  csmIndisponibil = false;
   try {
   // Protectie simpla - doar cine stie parola poate declansa functia
   if (CRON_SECRET && req.query.secret !== CRON_SECRET) {
@@ -295,9 +410,9 @@ module.exports = async function handler(req, res) {
     const toate = dosare.concat(dosareLucru).filter(x => detInst(x.instanta));
     const now = new Date();
 
-    await ruleazaInLoturi(toate, 5, async (dosar) => {
+    await ruleazaInLoturi(toate, 8, async (dosar) => {
       try {
-        const rezultate = await apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dosar.numar, institutie: detInst(dosar.instanta) });
+        const rezultate = await cautaDosarUnificat(dosar);
         if (!rezultate || !rezultate.length) return;
         for (const r of rezultate) {
           const sedinte = r.sedinte || [];
@@ -387,7 +502,9 @@ module.exports = async function handler(req, res) {
     const candidatiApel = dosareTerminate.filter(x => x.caleAtac && x.caleAtac !== 'Niciuna' && !x.apelDetectat);
     for (const dos of candidatiApel) {
       try {
-        const rezultate = await apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dos.numar, institutie: null });
+        // Intai portalul nou; daca nu gaseste alta instanta, se intreaba si portalul vechi
+        let rezultate = (await cautaApelCsm(dos)).map(nume => ({ institutie: nume }));
+        if (!rezultate.length) rezultate = await apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dos.numar, institutie: null });
         if (rezultate && rezultate.length) {
           for (const r of rezultate) {
             const gasitInst = r.institutie || '';
@@ -421,3 +538,6 @@ module.exports = async function handler(req, res) {
     return res.status(200).json({ ok: false, eroare: e.message, stack: e.stack });
   }
 };
+
+// Trebuie pus DUPA module.exports = handler, altfel este suprascris
+module.exports.config = { maxDuration: 60 };
