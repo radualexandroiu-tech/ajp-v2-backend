@@ -162,6 +162,16 @@ function sedinteCsm(det) {
   return sedinte;
 }
 
+// "Cai atac" de pe portalul nou: lista goala daca scrie "Nu exista informatii"
+function caiAtacCsm(det) {
+  const v = det && det.caiAtac;
+  const plin = x => x !== null && x !== undefined && String(x).trim() !== '' && !/^nu exista/i.test(normTxt(String(x)).trim());
+  if (!v) return [];
+  if (Array.isArray(v)) return v.filter(e => (e && typeof e === 'object') ? Object.values(e).some(plin) : plin(e)).slice(0, 10);
+  if (typeof v === 'object') return Object.values(v).some(plin) ? [v] : [];
+  return plin(v) ? [{ text: String(v) }] : [];
+}
+
 // Cauta pe portalul nou si returneaza dosarele in aceeasi forma ca portal.just.ro
 async function cautaCsm(numarDosar, numeParte, codInstitutie) {
   const numar = String(numarDosar || '').trim();
@@ -184,7 +194,8 @@ async function cautaCsm(numarDosar, numeParte, codInstitutie) {
       stadiuProcesual: (det && det.denumireStadiuProcesual) || g.stadiuProcesual || '',
       obiect: (det && det.obiectDosar) || g.obiectDosar || '',
       parti: ((det && det.parti) || []).map(p => ({ nume: p.numeParte, calitateParte: p.calitateParte })),
-      sedinte: sedinteCsm(det || {})
+      sedinte: sedinteCsm(det || {}),
+      caiAtac: caiAtacCsm(det || {})
     });
   }
   return rezultate;
@@ -227,6 +238,18 @@ async function handler(req, res) {
     const areSedinte = nou && nou.some(r => r.sedinte.length);
     if (cod && areSedinte) {
       return res.status(200).json({ ok: true, result: nou, sursa: 'portal.csm1909.ro' });
+    }
+    // Dosar gasit pe portalul nou, dar fara sedinte inca (dosar nou): ramane pe portalul nou,
+    // iar linkul se pastreaza. Se intreaba si portalul vechi doar pentru sedinte, daca are.
+    if (cod && nou && nou.length) {
+      let vechiS = [];
+      try { vechiS = await cautaVechi(body); } catch (e) { /* ramane doar portalul nou */ }
+      let foloseste = false;
+      for (const r of nou) {
+        const v = vechiS.find(x => String(x.numar || '').trim().toLowerCase() === String(r.numar || '').trim().toLowerCase());
+        if (v && Array.isArray(v.sedinte) && v.sedinte.length) { r.sedinte = v.sedinte; foloseste = true; }
+      }
+      return res.status(200).json({ ok: true, result: nou, sursa: foloseste ? 'portal.csm1909.ro + portal.just.ro' : 'portal.csm1909.ro' });
     }
     // Fara instanta (verificare apel): se combina ambele portaluri
     // Cu instanta, dar nimic util pe portalul nou: se foloseste portalul vechi

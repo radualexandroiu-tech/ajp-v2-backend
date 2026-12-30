@@ -207,6 +207,35 @@ function sedinteCsm(dosarCsm) {
   return sedinte;
 }
 
+// "Cai atac" de pe portal: lista goala daca nu exista informatii (sau scrie "Nu exista informatii")
+function caiAtacCsm(det) {
+  const v = det && det.caiAtac;
+  const plin = x => x !== null && x !== undefined && String(x).trim() !== '' && !/^nu exista/i.test(normTxt(String(x)).trim());
+  if (!v) return [];
+  if (Array.isArray(v)) return v.filter(e => (e && typeof e === 'object') ? Object.values(e).some(plin) : plin(e)).slice(0, 10);
+  if (typeof v === 'object') return Object.values(v).some(plin) ? [v] : [];
+  return plin(v) ? [{ text: String(v) }] : [];
+}
+// Text scurt din "Cai atac" (portalul da: data declarare, parte declaranta, cale de atac).
+// Daca nu recunoaste campurile, pune cap la cap valorile primite (fara sa ghiceasca).
+function textCaiAtac(arr) {
+  const fv = v => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(v)); return m ? m[3] + '.' + m[2] + '.' + m[1] : String(v).trim(); };
+  const una = e => {
+    if (!(e && typeof e === 'object')) return fv(e);
+    const ent = Object.entries(e).filter(([k, v]) => v !== null && v !== undefined && typeof v !== 'object' && String(v).trim() !== '');
+    const data = ent.find(([k, v]) => /data|date/.test(k.toLowerCase()) && /^(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})/.test(String(v)));
+    const parte = ent.find(([k]) => /parte|declarant/.test(k.toLowerCase()));
+    const tip = ent.find(([k, v]) => /cale|tip/.test(k.toLowerCase()) && isNaN(Number(v)));
+    if (tip || parte || data) {
+      const t = tip ? String(tip[1]).trim() : '';
+      return (t ? t + (/contesta/i.test(t) ? ' declarata' : ' declarat') : 'Cale de atac declarata') + (parte ? ' de ' + String(parte[1]).trim() : '') + (data ? ' la ' + fv(data[1]) : '');
+    }
+    return ent.map(([k, v]) => fv(v)).join(' - ');
+  };
+  const t = (arr || []).map(una).filter(Boolean).join(' | ');
+  return t ? t.slice(0, 200) : 'vezi detaliile pe portal';
+}
+
 async function cautaCsm(dosar) {
   if (csmIndisponibil) return null;
   const cod = detInst(dosar.instanta);
@@ -226,55 +255,85 @@ async function cautaCsm(dosar) {
   const rezultate = [];
   for (const g of potrivite) {
     const det = await csmPost('/Dosar', { dosarId: String(g.dosarId), utilizatorId: null });
-    rezultate.push({ institutie: g.denumireInstitutie, numar: String(g.numarDosar || '').trim(), linkCsm: 'https://portal.csm1909.ro/dosar/' + String(g.dosarId), sedinte: sedinteCsm(det || {}) });
+    rezultate.push({ institutie: g.denumireInstitutie, numar: String(g.numarDosar || '').trim(), linkCsm: 'https://portal.csm1909.ro/dosar/' + String(g.dosarId), sedinte: sedinteCsm(det || {}), caiAtac: caiAtacCsm(det || {}) });
   }
   return rezultate;
 }
 
 // Portalul nou intai, apoi cel vechi. Raspuns gol = se pastreaza ce exista deja.
+// Daca dosarul exista pe portalul nou dar nu are inca sedinte (dosar nou), ramane pe portalul nou
+// (linkul se pastreaza); portalul vechi e intrebat doar ca sa completeze sedintele, daca are.
 async function cautaDosarUnificat(dosar) {
+  let nou = null;
   try {
-    const nou = await cautaCsm(dosar);
+    nou = await cautaCsm(dosar);
     if (nou && nou.some(r => r.sedinte.length)) return nou;
   } catch (e) {
     console.error('Eroare portal nou pentru ' + dosar.numar + ':', e.message);
   }
-  return apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dosar.numar, institutie: detInst(dosar.instanta) });
+  let vechi = [];
+  try { vechi = await apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dosar.numar, institutie: detInst(dosar.instanta) }); }
+  catch (e) { if (!(nou && nou.length)) throw e; }
+  if (nou && nou.length) {
+    for (const r of nou) {
+      const v = (vechi || []).find(x => String(x.numar || '').trim().toLowerCase() === String(r.numar || '').trim().toLowerCase());
+      if (v && Array.isArray(v.sedinte) && v.sedinte.length) r.sedinte = v.sedinte;
+    }
+    return nou;
+  }
+  return vechi;
 }
 
 // Dosar terminat cu cale de atac: cauta pe portalul nou aceeasi cauza la o ALTA instanta
 // (numarul ramane acelasi; la instanta superioara poate apare cu sufix, ex. /a1).
-async function cautaApelCsm(dos) {
-  if (csmIndisponibil) return [];
+// Cauta pe portalul nou: (a) aceeasi cauza la o ALTA instanta, (b) "Cai atac" completat la instanta dosarului.
+async function verificaCsmTerminat(dos) {
+  const gol = { gasit: false, alte: [], cai: [] };
+  if (csmIndisponibil) return gol;
   const numar = String(dos.numar || '').trim().toLowerCase();
-  if (!numar) return [];
+  if (!numar) return gol;
   let lista;
   try {
     lista = await csmPost('/Cautare/CautaDosare', { institutie_id: null, numarDosar: String(dos.numar).trim(), numeParte: '', dataStartDosar: null, dataStopDosar: null });
   } catch (e) {
     csmIndisponibil = true;
     console.error('Portal nou (CSM) indisponibil la verificarea apelului:', e.message);
-    return [];
+    return gol;
   }
-  if (!Array.isArray(lista)) return [];
+  if (!Array.isArray(lista)) return gol;
   const codInitial = detInst(dos.instanta);
-  return lista
-    .filter(x => {
-      const n = String(x.numarDosar || '').trim().toLowerCase();
-      return n === numar || n.indexOf(numar + '/') === 0;
-    })
-    .map(x => x.denumireInstitutie || '')
-    .filter(nume => {
-      if (!nume) return false;
-      const cod = detInst(nume);
-      if (cod && codInitial) return cod !== codInitial;
-      return normTxt(nume).indexOf(normTxt(dos.instanta || '').slice(0,10)) === -1;
-    });
+  const potrivite = lista.filter(x => {
+    const n = String(x.numarDosar || '').trim().toLowerCase();
+    return n === numar || n.indexOf(numar + '/') === 0;
+  });
+  const out = { gasit: potrivite.length > 0, alte: [], cai: [] };
+  for (const x of potrivite) {
+    const nume = x.denumireInstitutie || '';
+    if (!nume) continue;
+    const cod = detInst(nume);
+    const diferita = (cod && codInitial) ? cod !== codInitial : normTxt(nume).indexOf(normTxt(dos.instanta || '').slice(0,10)) === -1;
+    if (diferita) { out.alte.push(nume); continue; }
+    if (String(x.numarDosar || '').trim().toLowerCase() !== numar) continue;
+    try {
+      const det = await csmPost('/Dosar', { dosarId: String(x.dosarId), utilizatorId: null });
+      out.cai = out.cai.concat(caiAtacCsm(det || {}));
+    } catch (e) { console.error('Eroare citire cai atac ' + dos.numar + ':', e.message); }
+  }
+  return out;
 }
 
 function textCaleAtac(cale) {
   const m = { 'Apel': 'Apel declarat', 'Recurs': 'Recurs declarat', 'Contestatie': 'Contestatie declarata' };
-  return m[cale] || (cale + ' declarat(a)');
+  return m[cale] || 'Cale de atac declarata';
+}
+
+// Zile intregi de la o data (ISO) pana azi, pe ora Bucurestiului. Data lipsa = foarte mult (Infinity).
+function zileDeLa(iso, azi) {
+  if (!iso) return Infinity;
+  const a = Date.parse(String(iso).slice(0, 10) + 'T00:00:00Z');
+  const b = Date.parse(String(azi) + 'T00:00:00Z');
+  if (isNaN(a) || isNaN(b)) return Infinity;
+  return Math.round((b - a) / 86400000);
 }
 
 const APP_BASE_URL = 'https://radualexandroiu-tech.github.io/ajp-v2/';
@@ -416,7 +475,18 @@ module.exports = async function handler(req, res) {
         if (!rezultate || !rezultate.length) return;
         // retinem linkul direct catre dosar pe portalul nou (daca dosarul a fost gasit acolo)
         const rLink = rezultate.find(x => x.linkCsm && String(x.numar || '').trim().toLowerCase() === String(dosar.numar || '').trim().toLowerCase());
-        if (rLink && dosar.linkCsm !== rLink.linkCsm) { dosar.linkCsm = rLink.linkCsm; schimbat = true; }
+        // linkul se completeaza singur doar daca e gol (un link scris de mana nu se inlocuieste)
+        if (rLink && !dosar.linkCsm) { dosar.linkCsm = rLink.linkCsm; schimbat = true; }
+        // "Cai atac" completat pe portalul nou la instanta dosarului
+        const rCai = rezultate.find(x => x.linkCsm && Array.isArray(x.caiAtac) && x.caiAtac.length && String(x.numar || '').trim().toLowerCase() === String(dosar.numar || '').trim().toLowerCase());
+        if (rCai) {
+          const txtCai = textCaiAtac(rCai.caiAtac);
+          if (dosar.caiAtacText !== txtCai) {
+            dosar.caiAtacText = txtCai; dosar.caiAtacData = azi; schimbat = true; totalNotificari++;
+            pushJurnal(jurnal, 'eroare', 'Cale de atac pe portal - ' + dosar.numar, dosar.id, txtCai);
+            await sendPush(userId, '⚖️ Cale de atac declarata - ' + dosar.numar, txtCai, dosar.id);
+          }
+        }
         for (const r of rezultate) {
           const sedinte = r.sedinte || [];
           for (const s of sedinte) {
@@ -500,32 +570,73 @@ module.exports = async function handler(req, res) {
       schimbat = true;
     }
 
-    // --- 3. Verificare apel pe dosare terminate (numar dosar ramane acelasi, se schimba instanta) ---
+    // --- 3. Verificare apel/recurs/contestatie pe dosare terminate ---
+    // Se verifica la 2 saptamani: dosarele terminate in ultimele 90 de zile + cele cu cale de atac aleasa
+    // (acestea fara limita de timp, pana se gaseste apelul). Se cauta (a) "Cai atac" completat pe portal
+    // si (b) aceeasi cauza la alta instanta (numarul ramane acelasi, uneori cu sufix /a1).
     const dosareTerminate = d.dosareTerminate || [];
-    const candidatiApel = dosareTerminate.filter(x => x.caleAtac && x.caleAtac !== 'Niciuna' && !x.apelDetectat);
+    const candidatiApel = dosareTerminate.filter(x => {
+      if (x.apelDetectat || x.isUP || !detInst(x.instanta)) return false;
+      const cuCale = x.caleAtac && x.caleAtac !== 'Niciuna';
+      if (!cuCale && zileDeLa(x.dataTerminare, azi) > 90) return false;
+      return zileDeLa(x.ultimaVerificareApel, azi) >= 14;
+    });
     for (const dos of candidatiApel) {
       try {
-        // Intai portalul nou; daca nu gaseste alta instanta, se intreaba si portalul vechi
-        let rezultate = (await cautaApelCsm(dos)).map(nume => ({ institutie: nume }));
-        if (!rezultate.length) rezultate = await apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dos.numar, institutie: null });
-        if (rezultate && rezultate.length) {
-          for (const r of rezultate) {
+        const csm = await verificaCsmTerminat(dos);
+        let alte = csm.alte.map(nume => ({ institutie: nume }));
+        let cai = csm.cai;
+        if (!alte.length) {
+          const vechi = await apeleazaPortal({ metoda: 'CautareDosare', numarDosar: dos.numar, institutie: null });
+          for (const r of (vechi || [])) {
             const gasitInst = r.institutie || '';
-            if (gasitInst && normTxt(gasitInst).indexOf(normTxt(dos.instanta || '').slice(0,10)) === -1) {
-              dos.apelDetectat = true;
-              dos.apelInstanta = gasitInst;
-              schimbat = true;
-              totalNotificari++;
-              const txt = textCaleAtac(dos.caleAtac);
-              pushJurnal(jurnal, 'eroare', txt + ' - ' + dos.numar + ' se afla acum la ' + gasitInst, dos.id, null);
-              await sendPush(userId, '⚖️ ' + txt + ' - ' + dos.numar, 'Dosarul se afla acum la ' + gasitInst);
-              break;
-            }
+            if (gasitInst && normTxt(gasitInst).indexOf(normTxt(dos.instanta || '').slice(0,10)) === -1) alte.push({ institutie: gasitInst });
+            else if (gasitInst && Array.isArray(r.caiAtac) && r.caiAtac.length && !cai.length) cai = caiAtacCsm({ caiAtac: r.caiAtac });
           }
+        }
+        dos.ultimaVerificareApel = azi;
+        schimbat = true;
+        if (cai.length) {
+          const txtCai = textCaiAtac(cai);
+          if (dos.caiAtacText !== txtCai) {
+            dos.caiAtacText = txtCai; dos.caiAtacData = azi;
+            totalNotificari++;
+            pushJurnal(jurnal, 'eroare', 'Cale de atac pe portal - ' + dos.numar, dos.id, txtCai);
+            await sendPush(userId, '⚖️ Cale de atac declarata - ' + dos.numar, txtCai, dos.id);
+          }
+        }
+        if (alte.length) {
+          const gasitInst = alte[0].institutie;
+          dos.apelDetectat = true;
+          dos.apelInstanta = gasitInst;
+          totalNotificari++;
+          const txt = textCaleAtac(dos.caleAtac);
+          pushJurnal(jurnal, 'eroare', txt + ' - ' + dos.numar + ' se afla acum la ' + gasitInst, dos.id, null);
+          await sendPush(userId, '⚖️ ' + txt, dos.numar + ' se afla acum la ' + gasitInst, dos.id);
         }
       } catch (e) {
         console.error('Eroare verificare apel ' + dos.numar + ':', e.message);
       }
+    }
+
+    // --- 4. Memento termen de apel/recurs/contestatie (data-limita introdusa in aplicatie) ---
+    // Se trimite o data pentru fiecare prag: 7, 3, 1 zile si in ultima zi. Se opreste daca apelul
+    // s-a declarat deja (gasit pe portal).
+    for (const dos of dosareTerminate) {
+      if (!dos.dataLimitaCaleAtac || dos.apelDetectat || dos.caiAtacText) continue;
+      const ramase = -zileDeLa(dos.dataLimitaCaleAtac, azi);
+      if (!isFinite(ramase) || ramase < 0) continue;
+      const praguri = [7, 3, 1, 0];
+      const trimise = Array.isArray(dos.memoCaleAtac) ? dos.memoCaleAtac : [];
+      if (!praguri.some(p => ramase <= p && !trimise.includes(p))) continue;
+      dos.memoCaleAtac = trimise.concat(praguri.filter(p => p >= ramase && !trimise.includes(p)));
+      schimbat = true;
+      totalNotificari++;
+      const cale = (dos.caleAtac && dos.caleAtac !== 'Niciuna') ? dos.caleAtac.toLowerCase() : 'cale de atac';
+      const mesaj = ramase === 0 ? 'Azi expira termenul pentru ' + cale + ' - ' + dos.numar
+        : 'Mai sunt ' + ramase + (ramase === 1 ? ' zi' : ' zile') + ' pana la termenul pentru ' + cale + ' - ' + dos.numar;
+      pushJurnal(jurnal, 'eroare', mesaj, dos.id, 'Ultima zi: ' + fmtPortal(dos.dataLimitaCaleAtac));
+      await sendPush(userId, '⏰ Termen ' + cale, mesaj, dos.id);
     }
 
     if (schimbat) {
